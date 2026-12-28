@@ -1,0 +1,44 @@
+import fs from "node:fs/promises";
+import { gzipSync } from "node:zlib";
+const countries = [{code:"pe",id:28,locale:"es-PE",name:"Perú"}];
+const now = Math.floor(Date.now()/1000), from = now-7200, to = now+259200, chunkSize=25;
+const esc = v => String(v ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&apos;");
+const list = v => Array.isArray(v) ? v : Array.isArray(v?.List) ? v.List : Array.isArray(v?.Content) ? v.Content : [];
+function slug(v){return String(v??"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/[^a-z0-9]/g,"");}
+function epoch(v){ if(typeof v==="number" || (typeof v==="string" && /^\d{9,13}$/.test(v))){const n=Number(v);return n>1e12?Math.floor(n/1000):Math.floor(n);} const n=Date.parse(v);return Number.isNaN(n)?NaN:Math.floor(n/1000); }
+function stamp(v){const n=epoch(v);if(!Number.isFinite(n))return null;const d=new Date(n*1000),p=x=>String(x).padStart(2,"0");return String(d.getUTCFullYear())+p(d.getUTCMonth()+1)+p(d.getUTCDate())+p(d.getUTCHours())+p(d.getUTCMinutes())+p(d.getUTCSeconds())+" +0000";}
+async function json(url){const r=await fetch(url,{headers:{accept:"application/json","user-agent":"ottlat-pe-epg/1.0"},signal:AbortSignal.timeout(30000)});if(!r.ok)throw Error("HTTP "+r.status+" "+r.statusText);return r.json();}
+async function collect(c){const base="https://contentapi-"+c.code+".cdn.telefonica.com/"+c.id+"/default/"+c.locale;const cat=await json(base+"/contents/all?contentTypes=LCH&ca_active=true&orderBy=contentOrder&limit=1000");const raw=list(cat?.Content);if(!raw.length)throw Error("Catálogo sin Content.List");const map=new Map(raw.filter(x=>x?.Pid).map(x=>[String(x.Pid),x]));const pids=[...map.keys()],programs=[],channelIds=new Map(),usedIds=new Set();for(const [pid,x] of map){const display=x.Name||x.ChannelName||x.CallLetter||pid;const key=slug(display)||slug(x.CallLetter)||pid.toLowerCase();let id="movistar."+c.code+"."+key;if(usedIds.has(id))id+="-"+slug(pid);usedIds.add(id);channelIds.set(pid,id);}
+for(let i=0;i<pids.length;i+=chunkSize){const q=new URLSearchParams({fields:"Title,ChannelName,Description,CallLetter,Start,End,LiveChannelPid",orderBy:"START_TIME:a",filteravailability:"true",liveChannelPids:pids.slice(i,i+chunkSize).join(","),starttime:String(from),endtime:String(to)});const data=await json(base+"/schedules?"+q.toString());for(const x of list(data?.Content)){const pid=String(x.LiveChannelPid??x.liveChannelPid??"");if(!map.has(pid))continue;const start=stamp(x.Start),stop=stamp(x.End);if(!start||!stop||epoch(x.End)<=epoch(x.Start))continue;programs.push({channel:channelIds.get(pid),start,stop,title:x.Title||"Sin título",desc:x.Description||""});}}
+const channels=[...map].map(([pid,x])=>({id:channelIds.get(pid),name:x.Name||x.ChannelName||x.CallLetter||pid,number:x.ChannelNumber||"",call:x.CallLetter||""}));if(!channels.length||!programs.length)throw Error("Fuente sin canales o sin programación; se requiere conservar la última guía válida.");return {country:c,channels,programs};}
+const results=[],errors=[];for(const c of countries){try{const r=await collect(c);results.push({...r,status:"actualizado"});console.log(c.code+": "+r.channels.length+" canales, "+r.programs.length+" programas");}catch(e){errors.push({country:c.code,error:e.message});console.error(c.code+": "+e.message);}}
+await fs.mkdir("dist",{recursive:true});
+if(errors.length){
+  const previousUrl="https://raw.githubusercontent.com/ottlat/mov.pe/gh-pages/epg.xml";
+  const response=await fetch(previousUrl,{headers:{"user-agent":"ottlat-mov-pe-fallback/1.0"},signal:AbortSignal.timeout(30000)});
+  if(!response.ok)throw Error("No se pudo recuperar la última guía publicada para aplicar el respaldo: HTTP "+response.status);
+  const previousXml=await response.text();
+  if(!previousXml.includes("<tv ")||!previousXml.includes("</tv>"))throw Error("La última guía publicada no es un XMLTV válido; se cancela la publicación por seguridad.");
+  for(const failure of errors){
+    const code=failure.country;
+    const channelMatches=previousXml.match(new RegExp('<channel id="movistar\\.'+code+'\\.[^"]+">[\\s\\S]*?<\\/channel>','g'))||[];
+    const programmeMatches=previousXml.match(new RegExp('<programme\\b(?=[^>]*\\bchannel="movistar\\.'+code+'\\.[^"]+")[^>]*>[\\s\\S]*?<\\/programme>','g'))||[];
+    if(!channelMatches.length||!programmeMatches.length)throw Error("No existe una sección anterior completa para "+code+"; se conserva la publicación actual sin cambios.");
+    const country=countries.find(x=>x.code===code);
+    results.push({country,channels:[],programs:[],channelCount:channelMatches.length,programmeCount:programmeMatches.length,channelXml:channelMatches.join("\n"),programmeXml:programmeMatches.join("\n"),status:"conservado"});
+    console.log(code+": se conserva la última guía válida ("+channelMatches.length+" canales, "+programmeMatches.length+" programas).");
+  }
+}
+const orderedResults=countries.map(c=>results.find(r=>r.country.code===c.code));
+if(orderedResults.some(r=>!r))throw Error("Falta una fuente sin respaldo; se cancela la publicación.");
+const channels=orderedResults.flatMap(x=>x.channels),all=orderedResults.flatMap(x=>x.programs),seen=new Set(),programs=[];for(const p of all){const k=[p.channel,p.start,p.stop,p.title].join("|");if(!seen.has(k)){seen.add(k);programs.push(p);}}
+const renderChannel=c=>'  <channel id="'+esc(c.id)+'">\n    <display-name>'+esc(c.name)+'</display-name>\n'+(c.number?'    <display-name>'+esc(c.number)+'</display-name>\n':"")+(c.call?'    <display-name>'+esc(c.call)+'</display-name>\n':"")+(c.icon?'    <icon src="'+esc(c.icon)+'" />\n':"")+'  </channel>';
+const cx=orderedResults.map(r=>r.channelXml??r.channels.map(renderChannel).join("\n")).join("\n");
+programs.sort((a,b)=>a.start.localeCompare(b.start)||a.channel.localeCompare(b.channel));
+const renderProgramme=p=>'  <programme start="'+p.start+'" stop="'+p.stop+'" channel="'+esc(p.channel)+'">\n    <title lang="es">'+esc(p.title)+'</title>\n'+(p.desc?'    <desc lang="es">'+esc(p.desc)+'</desc>\n':"")+'  </programme>';
+const px=orderedResults.map(r=>r.programmeXml??programs.filter(p=>p.channel.startsWith("movistar."+r.country.code+".")).map(renderProgramme).join("\n")).join("\n");
+const scheduleRows=[...px.matchAll(/<programme\b([^>]*)>/g)].map(m=>{const attr=n=>m[1].match(new RegExp('\\b'+n+'="([^"]+)"'))?.[1];return {channel:attr("channel"),start:attr("start"),stop:attr("stop")};}).filter(p=>p.channel&&p.start&&p.stop);const groups=new Map();for(const p of scheduleRows){if(!groups.has(p.channel))groups.set(p.channel,[]);groups.get(p.channel).push(p);}let overlaps=0;for(const a of groups.values()){a.sort((x,y)=>x.start.localeCompare(y.start));let furthest=null;for(const p of a){if(furthest&&p.start<furthest.stop)overlaps++;if(!furthest||p.stop>furthest.stop)furthest=p;}}
+const xml='<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE tv SYSTEM "xmltv.dtd">\n<tv generator-info-name="ottlat/mov.pe" generator-info-url="https://github.com/ottlat/mov.pe">\n'+cx+"\n"+px+"\n</tv>\n";
+const report={generatedAt:new Date().toISOString(),window:{start:new Date(from*1000).toISOString(),end:new Date(to*1000).toISOString()},countries:orderedResults.map(r=>({code:r.country.code,name:r.country.name,channels:r.channelCount??r.channels.length,programmes:r.programmeCount??r.programs.length,status:r.status})),totalChannels:orderedResults.reduce((n,r)=>n+(r.channelCount??r.channels.length),0),totalProgrammes:orderedResults.reduce((n,r)=>n+(r.programmeCount??r.programs.length),0),duplicatesRemoved:all.length-programs.length,overlappingProgrammes:overlaps};
+if(!report.totalChannels||!report.totalProgrammes)throw Error("La guía quedó vacía; no se publica.");await fs.writeFile("dist/epg.xml",xml);await fs.writeFile("dist/epg.xml.gz",gzipSync(Buffer.from(xml)));await fs.writeFile("dist/validation.json",JSON.stringify(report,null,2));console.log("OK "+report.totalChannels+" canales; "+report.totalProgrammes+" programas; "+overlaps+" solapamientos.");
+// Sincronización de actualización: ejecución coordinada de las guías publicadas.
