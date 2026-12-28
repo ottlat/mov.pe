@@ -16,4 +16,4 @@ GitHub Actions ejecuta la extracción automáticamente cada 3 horas y publica lo
 
 Los canales se identifican con el prefijo `movistar.pe.` y un identificador normalizado derivado del nombre del canal.
 
-Este repositorio es independiente de `ottlat/movistartv`. No modifica ni depende de las guías de Colombia, Chile o Argentina.
+Este repositorio es independiente.
