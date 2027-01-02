@@ -1,0 +1,20 @@
+{
+  "generatedAt": "2027-01-02T13:40:42.014Z",
+  "window": {
+    "start": "2027-01-02T11:40:27.000Z",
+    "end": "2027-01-05T13:40:27.000Z"
+  },
+  "countries": [
+    {
+      "code": "pe",
+      "name": "Perú",
+      "channels": 218,
+      "programmes": 21863,
+      "status": "actualizado"
+    }
+  ],
+  "totalChannels": 218,
+  "totalProgrammes": 21863,
+  "duplicatesRemoved": 0,
+  "overlappingProgrammes": 0
+}
